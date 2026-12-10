@@ -2,180 +2,201 @@ name: DevSecOps CI/CD Pipeline
 
 on:
   push:
-    branches: [ "main" ]
+    branches: ["main"]
   pull_request:
-    branches: [ "main" ]
+    branches: ["main"]
+  workflow_dispatch:        # adds a "Run workflow" button in the Actions tab
+
+permissions:
+  contents: read
+  actions: read
+  security-events: write    # needed to upload SARIF results to the Security tab
 
 env:
-  PYTHON_VERSION: "3.11"
+  PYTHON_VERSION: "3.12"
   IMAGE_NAME: "flask-devsecops-app"
+  # "false" = scans only report findings. Set to "true" to make HIGH/CRITICAL findings fail the build.
+  FAIL_ON_VULNS: "false"
 
 jobs:
-  # Stage 1: Code Setup & Tests
+  # Stage 1: Lint & unit tests
   build-and-test:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-          cache: 'pip'
+          cache: pip
+          cache-dependency-path: requirements*.txt
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          pip install -r requirements-dev.txt
 
       - name: Lint with flake8
-        run: |
-          # stop the build if there are Python syntax errors or undefined names
-          flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
-          # exit-zero treats all errors as warnings
-          flake8 . --count --exit-zero --max-complexity=10 --max-line-length=127 --statistics
+        run: flake8 .
 
-      - name: Test with pytest
-        run: |
-          pytest tests/
+      - name: Run tests with coverage
+        run: python -m pytest tests/ --cov=app --cov-report=term-missing
 
-  # Stage 2: SAST & Dependency Vulnerability Scan
+  # Stage 2: Python SAST (Bandit) + dependency & secret scan (Trivy FS)
   sast-and-dependency-scan:
     needs: build-and-test
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-          cache: 'pip'
 
-      - name: Install Bandit
-        run: pip install bandit
+      - name: Run Bandit (medium+ severity fails the job)
+        run: |
+          pip install bandit==1.8.0
+          bandit -r app/ -ll
 
-      - name: Run Bandit (Python SAST)
-        run: bandit -r app/ -c "bandit.yml" || echo "Bandit found issues but continuing for demo purposes"
-
-      - name: Run Trivy vulnerability scanner (FS scan)
+      - name: Trivy filesystem scan (dependencies + secrets)
         uses: aquasecurity/trivy-action@v0.35.0
         with:
-          scan-type: 'fs'
-          scan-ref: '.'
-          format: 'table'
-          exit-code: '0'
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,secret
           ignore-unfixed: true
-          vuln-type: 'os,library'
-          severity: 'CRITICAL,HIGH'
+          severity: CRITICAL,HIGH
+          format: sarif
+          output: trivy-fs.sarif
+          exit-code: ${{ env.FAIL_ON_VULNS == 'true' && '1' || '0' }}
 
-  # Stage 3: SAST - GitHub CodeQL Analysis
+      - name: Upload Trivy FS results to Security tab
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-fs.sarif
+          category: trivy-fs
+
+  # Stage 3: CodeQL SAST
   codeql-analysis:
     needs: build-and-test
     runs-on: ubuntu-latest
-    permissions:
-      actions: read
-      contents: read
-      security-events: write
-
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Initialize CodeQL
-        uses: github/codeql-action/init@v3
+      - uses: github/codeql-action/init@v3
         with:
           languages: python
+          queries: security-and-quality
 
-      - name: Perform CodeQL Analysis
-        uses: github/codeql-action/analyze@v3
+      - uses: github/codeql-action/analyze@v3
         with:
-          category: "/language:python"
+          category: /language:python
 
-  # Stage 4: Docker Build & Artifact
-  docker-build:
-    needs: sast-and-dependency-scan
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Build Docker image
-        run: |
-          docker build -t ${{ env.IMAGE_NAME }}:${{ github.sha }} .
-          docker save ${{ env.IMAGE_NAME }}:${{ github.sha }} > ${{ env.IMAGE_NAME }}.tar
-
-      - name: Upload Docker image artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: docker-image
-          path: ${{ env.IMAGE_NAME }}.tar
-          retention-days: 1
-
-  # Stage 5: IaC Security Scan (Terraform)
+  # Stage 4: Terraform IaC scan
   iac-scan:
+    needs: build-and-test
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Run Trivy vulnerability scanner in IaC mode
+      - name: Trivy config scan on ./infra
         uses: aquasecurity/trivy-action@v0.35.0
         with:
-          scan-type: 'config'
-          hide-progress: false
-          format: 'table'
-          exit-code: '0'
-          scan-ref: './infra'
-          severity: 'CRITICAL,HIGH'
+          scan-type: config
+          scan-ref: ./infra
+          severity: CRITICAL,HIGH
+          format: sarif
+          output: trivy-iac.sarif
+          exit-code: ${{ env.FAIL_ON_VULNS == 'true' && '1' || '0' }}
 
-  # Stage 6: Container Scan & SBOM Generation
+      - name: Upload IaC results to Security tab
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-iac.sarif
+          category: trivy-iac
+
+  # Stage 5: Docker build (image passed to next job as an artifact)
+  docker-build:
+    needs: [sast-and-dependency-scan, codeql-analysis]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: ${{ env.IMAGE_NAME }}:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test the container
+        run: |
+          docker run -d --name smoke -p 5000:5000 ${{ env.IMAGE_NAME }}:${{ github.sha }}
+          for i in $(seq 1 15); do
+            curl -fs http://localhost:5000/health && exit 0
+            sleep 2
+          done
+          docker logs smoke
+          exit 1
+
+      - name: Save image
+        run: docker save ${{ env.IMAGE_NAME }}:${{ github.sha }} -o image.tar
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: docker-image
+          path: image.tar
+          retention-days: 1
+
+  # Stage 6: Container scan + SBOM
   container-scan-and-sbom:
     needs: docker-build
     runs-on: ubuntu-latest
-    permissions:
-      actions: read
-      contents: read
-      security-events: write
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Download Docker image artifact
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
           name: docker-image
 
-      - name: Load Docker image
-        run: docker load < ${{ env.IMAGE_NAME }}.tar
+      - name: Load image
+        run: docker load -i image.tar
 
-      - name: Run Trivy vulnerability scanner on image
+      - name: Trivy image scan
         uses: aquasecurity/trivy-action@v0.35.0
         with:
-          image-ref: '${{ env.IMAGE_NAME }}:${{ github.sha }}'
-          format: 'sarif'
-          output: 'trivy-image-results.sarif'
-          exit-code: '0'
+          image-ref: ${{ env.IMAGE_NAME }}:${{ github.sha }}
           ignore-unfixed: true
-          vuln-type: 'os,library'
-          severity: 'CRITICAL,HIGH'
+          vuln-type: os,library
+          severity: CRITICAL,HIGH
+          format: sarif
+          output: trivy-image.sarif
+          exit-code: ${{ env.FAIL_ON_VULNS == 'true' && '1' || '0' }}
 
-      - name: Upload Trivy scan results to GitHub Security tab
+      - name: Upload image scan to Security tab
+        if: always()
         uses: github/codeql-action/upload-sarif@v3
         with:
-          sarif_file: 'trivy-image-results.sarif'
+          sarif_file: trivy-image.sarif
+          category: trivy-image
 
       - name: Generate CycloneDX SBOM
+        if: always()
         uses: aquasecurity/trivy-action@v0.35.0
         with:
-          image-ref: '${{ env.IMAGE_NAME }}:${{ github.sha }}'
-          format: 'cyclonedx'
-          output: 'bom.json'
+          image-ref: ${{ env.IMAGE_NAME }}:${{ github.sha }}
+          format: cyclonedx
+          output: bom.json
 
-      - name: Upload SBOM as artifact
+      - name: Upload SBOM
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: sbom
+          name: sbom-cyclonedx
           path: bom.json
+          retention-days: 90

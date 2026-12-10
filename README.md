@@ -1,110 +1,65 @@
 # Flask DevSecOps App
 
-[![DevSecOps Pipeline](https://github.com/VirenSawant07/flask-app-pipeline/actions/workflows/devsecops-pipeline.yml/badge.svg)](https://github.com/VirenSawant07/flask-app-pipeline/actions/workflows/devsecops-pipeline.yml)
+A small Flask web app with a 6-stage DevSecOps pipeline on GitHub Actions and AWS ECS Fargate infrastructure written in Terraform.
 
-This is a production-ready, security-hardened Python Flask web application complete with a 6-stage automated DevSecOps CI/CD pipeline and Infrastructure as Code (IaC) using AWS ECS Fargate and Terraform.
+## Pipeline
 
-## Project Structure
+| Stage | Tool | What it does |
+|-------|------|--------------|
+| 1. Build & test | flake8, pytest | Lint the code and run unit tests with coverage |
+| 2. SAST & dependency scan | Bandit, Trivy FS | Find insecure Python code, vulnerable packages and leaked secrets |
+| 3. CodeQL | GitHub CodeQL | Deep static analysis of the Python code |
+| 4. IaC scan | Trivy config | Check the Terraform in `infra/` for misconfigurations |
+| 5. Docker build | Buildx | Build the image, start it and check `/health` (smoke test) |
+| 6. Container scan & SBOM | Trivy image | Scan the image for CVEs and generate a CycloneDX SBOM |
 
+Stages 2, 3 and 4 run in parallel after stage 1. All scan results appear in the repo's **Security → Code scanning** tab, and the SBOM is downloadable from each run's **Artifacts**.
+
+By default the Trivy scans only *report* findings. To make HIGH/CRITICAL findings fail the build, set `FAIL_ON_VULNS: "true"` in `.github/workflows/devsecops-pipeline.yml`. Bandit always fails the build on medium-or-higher issues.
+
+> The repository must be **public** (or have GitHub Advanced Security) for CodeQL and the Security-tab uploads to work.
+
+## Run locally
+
+```bash
+python -m venv venv
+source venv/bin/activate          # Windows: venv\Scripts\activate
+pip install -r requirements-dev.txt
+
+flask --app app.main run          # http://localhost:5000
+python -m pytest tests/           # tests
+flake8 .                          # lint
+bandit -r app/ -ll                # security scan
 ```
-├── app/                      # Flask application code
-│   ├── templates/            # HTML frontend templates
-│   │   └── index.html        # Premium landing page
-│   ├── static/               # Static assets
-│   │   └── css/style.css     # Vanilla CSS styling
-│   ├── __init__.py           # App initialization
-│   ├── main.py               # Routes and API endpoints
-│   └── config.py             # Environment configurations
-├── tests/                    # Pytest test suite
-│   └── test_main.py          # Unit tests for the application
-├── infra/                    # Terraform Infrastructure as Code
-│   ├── main.tf               # AWS ECS, ECR, ALB, Security Groups
-│   ├── variables.tf          # Terraform variables
-│   └── outputs.tf            # Terraform outputs
-├── .github/workflows/        # GitHub Actions CI/CD Pipeline
-│   └── devsecops-pipeline.yml# 6-stage DevSecOps pipeline
-├── Dockerfile                # Security-hardened Docker image build
-├── requirements.txt          # Python dependencies
-└── README.md                 # Project documentation
-```
 
-## Local Development
+## Run with Docker
 
-### Prerequisites
-- Python 3.11
-- Docker
-- Terraform (for infrastructure deployment)
-
-### Setup
-
-1. Create a virtual environment:
-   ```bash
-   python -m venv venv
-   source venv/bin/activate  # On Windows: venv\Scripts\activate
-   ```
-
-2. Install dependencies:
-   ```bash
-   pip install -r requirements.txt
-   ```
-
-3. Run the application locally:
-   ```bash
-   python app/main.py
-   ```
-   The app will be available at `http://localhost:5000`.
-
-4. Run the test suite:
-   ```bash
-   pytest tests/
-   ```
-
-### Docker
-
-To build and run the Docker image locally:
 ```bash
 docker build -t flask-devsecops-app .
 docker run -p 5000:5000 flask-devsecops-app
 ```
 
-## Infrastructure
+## Infrastructure (optional, costs money on AWS)
 
-The infrastructure for AWS ECS Fargate (ECR, ALB, security groups) is defined with Terraform in the `infra/` directory. The Terraform is validated and security-scanned in CI; I haven't kept it deployed, to avoid AWS costs.
+`infra/` creates an ECR repository, an ECS Fargate cluster running 2 containers, an Application Load Balancer and CloudWatch logs.
 
-To deploy:
 ```bash
 cd infra
 terraform init
-terraform plan
-terraform apply
+terraform apply                    # creates ECR + cluster + ALB
+# push an image to the ECR URL from the outputs, tagged e.g. with your commit SHA,
+# then: terraform apply -var="image_tag=<that tag>"
+terraform destroy                  # remove everything when done
 ```
 
-## CI/CD Pipeline
+## Project structure
 
-The GitHub Actions pipeline (`devsecops-pipeline.yml`) runs on push and pull requests to the `main` branch and consists of 6 stages:
-1. **Code Setup & Tests**: Lints code and runs unit tests.
-2. **SAST & Dependency Scan**: Uses Bandit and Trivy to scan for vulnerabilities.
-3. **GitHub CodeQL**: Runs CodeQL static analysis.
-4. **Docker Build**: Builds and saves the Docker image as an artifact.
-5. **IaC Scan**: Scans the Terraform code using Trivy.
-6. **Container Scan**: Scans the built Docker image using Trivy and generates a CycloneDX SBOM.
-
-```mermaid
-flowchart LR
-    A[Lint + pytest] --> B[Bandit + Trivy FS]
-    A --> C[CodeQL]
-    B --> D[Docker build]
-    D --> E[Trivy image scan + SBOM]
-    F[Trivy IaC scan]
 ```
-
-## ✅ Results
-- 6-stage pipeline runs in about **2 minutes** on every push and pull request to `main`
-- Code, dependencies, Terraform and the final image are all scanned; findings go to the GitHub **Security** tab, with a CycloneDX SBOM per run
-
-## 🔒 Design decision
-Scans currently **report** findings (`exit-code: 0`) instead of failing the build. Next step: fail on `CRITICAL` issues in the container scan.
-
-## 🔭 What's next
-- Fail the build on CRITICAL vulnerabilities
-- Deploy automatically to ECS after a green pipeline, using GitHub OIDC (no stored AWS keys)
+app/                 Flask app (routes, config, template, CSS)
+tests/               pytest tests
+infra/               Terraform for AWS ECS Fargate
+.github/workflows/   DevSecOps pipeline
+Dockerfile           Multi-stage, non-root image with a health check
+requirements.txt     Runtime dependencies
+requirements-dev.txt Test, lint and scan tools
+```

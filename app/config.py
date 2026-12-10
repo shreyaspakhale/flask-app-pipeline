@@ -1,26 +1,35 @@
 import os
+import secrets
+
 
 class Config:
-    SECRET_KEY = os.environ.get("SECRET_KEY", "dev-secret-key-change-in-production")
+    # Read from the environment; fall back to a random key so nothing secret is hardcoded.
+    SECRET_KEY = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
     TESTING = False
+    DEBUG = False
+
 
 class DevelopmentConfig(Config):
     DEBUG = True
 
+
 class TestingConfig(Config):
     TESTING = True
 
+
 class ProductionConfig(Config):
-    # Enforce stricter settings in production
     SESSION_COOKIE_SECURE = True
     SESSION_COOKIE_HTTPONLY = True
+    SESSION_COOKIE_SAMESITE = "Lax"
 
-config = {
+
+CONFIGS = {
     "development": DevelopmentConfig,
     "testing": TestingConfig,
     "production": ProductionConfig,
-    "default": DevelopmentConfig
+    "default": DevelopmentConfig,
 }
 
-def get_config(config_name):
-    return config.get(config_name, config["default"])
+
+def get_config(name):
+    return CONFIGS.get(name, CONFIGS["default"])

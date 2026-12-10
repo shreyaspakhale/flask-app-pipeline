@@ -1,48 +1,23 @@
-# Stage 1: Build stage
-FROM python:3.11-slim as builder
-
-# Set working directory
-WORKDIR /app
-
-# Install build dependencies
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential \
+# ---- Stage 1: build wheels (incl. all dependencies) ----
+FROM python:3.12-slim AS builder
+WORKDIR /build
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential \
     && rm -rf /var/lib/apt/lists/*
-
-# Copy requirements and install
 COPY requirements.txt .
-RUN pip wheel --no-cache-dir --no-deps --wheel-dir /app/wheels -r requirements.txt
+RUN pip wheel --no-cache-dir --wheel-dir /wheels -r requirements.txt
 
-# Stage 2: Final runtime stage
-FROM python:3.11-slim
-
-# Set environment variables
+# ---- Stage 2: minimal runtime ----
+FROM python:3.12-slim
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    FLASK_ENV=production
-
-# Create a non-root user and group
-RUN groupadd -r appuser && useradd -r -g appuser appuser
-
-# Set working directory
+    APP_ENV=production
+RUN groupadd -r appuser && useradd -r -g appuser -d /app appuser
 WORKDIR /app
-
-# Copy wheels from builder and install
-COPY --from=builder /app/wheels /wheels
-COPY --from=builder /app/requirements.txt .
-RUN pip install --no-cache /wheels/*
-
-# Copy application code
-COPY ./app ./app
-
-# Change ownership of the app directory
-RUN chown -R appuser:appuser /app
-
-# Switch to the non-root user
+COPY --from=builder /wheels /wheels
+RUN pip install --no-cache-dir --no-index --find-links=/wheels /wheels/* && rm -rf /wheels
+COPY --chown=appuser:appuser ./app ./app
 USER appuser
-
-# Expose the application port
 EXPOSE 5000
-
-# Run Gunicorn
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:5000/health').status==200 else 1)"
 CMD ["gunicorn", "--bind", "0.0.0.0:5000", "--workers", "3", "--access-logfile", "-", "app.main:app"]

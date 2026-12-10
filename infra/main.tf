@@ -1,4 +1,5 @@
 terraform {
+  required_version = ">= 1.5.0"
   required_providers {
     aws = {
       source  = "hashicorp/aws"
@@ -9,6 +10,12 @@ terraform {
 
 provider "aws" {
   region = var.aws_region
+  default_tags {
+    tags = {
+      Project   = var.app_name
+      ManagedBy = "terraform"
+    }
+  }
 }
 
 data "aws_vpc" "default" {
@@ -22,53 +29,51 @@ data "aws_subnets" "default" {
   }
 }
 
-# ECR Repository
-resource "aws_ecr_repository" "app_repo" {
+# ECR repository (immutable tags + scan on push)
+resource "aws_ecr_repository" "app" {
   name                 = var.app_name
   image_tag_mutability = "IMMUTABLE"
-
   image_scanning_configuration {
     scan_on_push = true
   }
 }
 
-# ECS Cluster
+# ECS cluster
 resource "aws_ecs_cluster" "main" {
   name = "${var.app_name}-cluster"
-
   setting {
     name  = "containerInsights"
     value = "enabled"
   }
 }
 
-# IAM Role for ECS Task Execution
-resource "aws_iam_role" "ecs_task_execution_role" {
-  name = "${var.app_name}-ecs-task-execution-role"
+resource "aws_cloudwatch_log_group" "app" {
+  name              = "/ecs/${var.app_name}"
+  retention_in_days = 30
+}
 
+# IAM role used by ECS to pull the image and write logs
+resource "aws_iam_role" "ecs_execution" {
+  name = "${var.app_name}-ecs-execution-role"
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [
-      {
-        Action = "sts:AssumeRole"
-        Effect = "Allow"
-        Principal = {
-          Service = "ecs-tasks.amazonaws.com"
-        }
-      }
-    ]
+    Statement = [{
+      Action    = "sts:AssumeRole"
+      Effect    = "Allow"
+      Principal = { Service = "ecs-tasks.amazonaws.com" }
+    }]
   })
 }
 
-resource "aws_iam_role_policy_attachment" "ecs_task_execution_role_policy" {
-  role       = aws_iam_role.ecs_task_execution_role.name
+resource "aws_iam_role_policy_attachment" "ecs_execution" {
+  role       = aws_iam_role.ecs_execution.name
   policy_arn = "arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
 }
 
-# Security Groups
-resource "aws_security_group" "alb_sg" {
+# Security groups: internet -> ALB:80, ALB -> containers:5000 only
+resource "aws_security_group" "alb" {
   name        = "${var.app_name}-alb-sg"
-  description = "Allow inbound HTTP/HTTPS traffic"
+  description = "Public HTTP to the load balancer"
   vpc_id      = data.aws_vpc.default.id
 
   ingress {
@@ -80,6 +85,7 @@ resource "aws_security_group" "alb_sg" {
   }
 
   egress {
+    description = "All outbound"
     from_port   = 0
     to_port     = 0
     protocol    = "-1"
@@ -87,20 +93,21 @@ resource "aws_security_group" "alb_sg" {
   }
 }
 
-resource "aws_security_group" "ecs_sg" {
+resource "aws_security_group" "ecs" {
   name        = "${var.app_name}-ecs-sg"
-  description = "Allow inbound traffic from ALB"
+  description = "Only the ALB may reach the containers"
   vpc_id      = data.aws_vpc.default.id
 
   ingress {
-    description     = "Traffic from ALB"
+    description     = "App port from ALB"
     from_port       = 5000
     to_port         = 5000
     protocol        = "tcp"
-    security_groups = [aws_security_group.alb_sg.id]
+    security_groups = [aws_security_group.alb.id]
   }
 
   egress {
+    description = "All outbound (pull image, send logs)"
     from_port   = 0
     to_port     = 0
     protocol    = "-1"
@@ -108,14 +115,13 @@ resource "aws_security_group" "ecs_sg" {
   }
 }
 
-# ALB
+# Application Load Balancer
 resource "aws_lb" "main" {
-  name               = "${var.app_name}-alb"
-  internal           = false
-  load_balancer_type = "application"
-  security_groups    = [aws_security_group.alb_sg.id]
-  subnets            = data.aws_subnets.default.ids
-
+  name                       = "${var.app_name}-alb"
+  internal                   = false
+  load_balancer_type         = "application"
+  security_groups            = [aws_security_group.alb.id]
+  subnets                    = data.aws_subnets.default.ids
   drop_invalid_header_fields = true
 }
 
@@ -138,7 +144,7 @@ resource "aws_lb_target_group" "app" {
 
 resource "aws_lb_listener" "http" {
   load_balancer_arn = aws_lb.main.arn
-  port              = "80"
+  port              = 80
   protocol          = "HTTP"
 
   default_action {
@@ -147,48 +153,42 @@ resource "aws_lb_listener" "http" {
   }
 }
 
-# ECS Task Definition
+# Task definition: one Fargate container
 resource "aws_ecs_task_definition" "app" {
   family                   = var.app_name
   network_mode             = "awsvpc"
   requires_compatibilities = ["FARGATE"]
   cpu                      = "256"
   memory                   = "512"
-  execution_role_arn       = aws_iam_role.ecs_task_execution_role.arn
+  execution_role_arn       = aws_iam_role.ecs_execution.arn
 
-  container_definitions = jsonencode([
-    {
-      name      = var.app_name
-      image     = "${aws_ecr_repository.app_repo.repository_url}:latest"
-      essential = true
-      portMappings = [
-        {
-          containerPort = 5000
-          hostPort      = 5000
-          protocol      = "tcp"
-        }
-      ]
-      environment = [
-        {
-          name  = "FLASK_ENV"
-          value = "production"
-        }
-      ]
+  container_definitions = jsonencode([{
+    name                   = var.app_name
+    image                  = "${aws_ecr_repository.app.repository_url}:${var.image_tag}"
+    essential              = true
+    portMappings           = [{ containerPort = 5000, protocol = "tcp" }]
+    environment            = [{ name = "APP_ENV", value = "production" }]
+    logConfiguration = {
+      logDriver = "awslogs"
+      options = {
+        "awslogs-group"         = aws_cloudwatch_log_group.app.name
+        "awslogs-region"        = var.aws_region
+        "awslogs-stream-prefix" = "ecs"
+      }
     }
-  ])
+  }])
 }
 
-# ECS Service
 resource "aws_ecs_service" "app" {
   name            = "${var.app_name}-service"
   cluster         = aws_ecs_cluster.main.id
   task_definition = aws_ecs_task_definition.app.arn
-  desired_count   = 2
+  desired_count   = var.desired_count
   launch_type     = "FARGATE"
 
   network_configuration {
     subnets          = data.aws_subnets.default.ids
-    security_groups  = [aws_security_group.ecs_sg.id]
+    security_groups  = [aws_security_group.ecs.id]
     assign_public_ip = true
   }
 
@@ -196,6 +196,11 @@ resource "aws_ecs_service" "app" {
     target_group_arn = aws_lb_target_group.app.arn
     container_name   = var.app_name
     container_port   = 5000
+  }
+
+  deployment_circuit_breaker {
+    enable   = true
+    rollback = true
   }
 
   depends_on = [aws_lb_listener.http]

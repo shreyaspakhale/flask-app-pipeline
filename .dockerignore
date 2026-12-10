@@ -1,27 +1,15 @@
+.git
+.github
 __pycache__/
 *.py[cod]
-*$py.class
-
-# Tests
 tests/
 .pytest_cache/
-
-# Environments
+.coverage
 .env
-.venv
-env/
 venv/
-ENV/
-
-# Infra
+.venv/
 infra/
 .terraform/
-*.tfstate
-*.tfstate.backup
-
-# IDEs
+*.tfstate*
 .idea/
 .vscode/
-
-# GitHub Actions
-.github/
